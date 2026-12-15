@@ -52,7 +52,7 @@ jobs:
             -device virtio-net-pci,netdev=net0 \
             -monitor unix:/tmp/qemu-monitor.sock,server,nowait \
             -serial file:haos-serial.log \
-            -nographic \
+            -display none \
             -daemonize
 
       - name: Wait for Home Assistant ready
