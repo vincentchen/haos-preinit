@@ -1,0 +1,83 @@
+name: Preinit HAOS qcow2
+on:
+  workflow_dispatch:
+
+jobs:
+  preinit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt update -y
+          sudo apt install -y qemu-system-x86 ovmf qemu-utils socat curl wget
+
+      - name: Download HAOS image
+        run: |
+          export HA_VERSION="18.4"
+          export DL_URL="https://github.com/home-assistant/operating-system/releases/download/${HA_VERSION}/haos_ova-${HA_VERSION}.qcow2.xz"
+          wget -q -O haos.qcow2.xz "$DL_URL"
+          unxz -k haos.qcow2.xz
+
+      - name: Prepare OVMF variables
+        run: |
+          cp /usr/share/OVMF/OVMF_VARS.fd ./ovmf-vars.fd
+
+      - name: Start QEMU
+        run: |
+          qemu-system-x86_64 \
+            -machine q35,accel=kvm:tcg \
+            -smp 2 \
+            -m 2048 \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \
+            -drive if=pflash,format=raw,file=./ovmf-vars.fd \
+            -drive file=haos.qcow2,if=virtio,format=qcow2 \
+            -netdev user,id=net0,net=10.0.2.0/24,hostfwd=tcp::8123-:8123 \
+            -device virtio-net-pci,netdev=net0 \
+            -monitor unix:/tmp/qemu-monitor.sock,server,nowait \
+            -serial file:haos-serial.log \
+            -nographic \
+            -daemonize
+
+      - name: Wait for Home Assistant ready
+        run: |
+          set -e
+          MAX_WAIT_SEC=2400
+          START=$(date +%s)
+          echo "Waiting for HA on 127.0.0.1:8123 ..."
+          while true; do
+            if curl --connect-timeout 3 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8123 | grep -E '^2|^3'; then
+              echo "✅ Home Assistant HTTP endpoint is ready"
+              break
+            fi
+            NOW=$(date +%s)
+            ELAPSED=$(( NOW - START ))
+            if [[ $ELAPSED -ge $MAX_WAIT_SEC ]]; then
+              echo "❌ Timeout waiting for HA"
+              cat haos-serial.log
+              exit 1
+            fi
+            sleep 15
+          done
+
+      - name: Graceful poweroff via QEMU monitor
+        run: |
+          echo "system_powerdown" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
+          sleep 90
+
+      - name: Stop QEMU if still alive
+        run: |
+          if socat - UNIX-CONNECT:/tmp/qemu-monitor.sock <<<'info status' 2>/dev/null; then
+            echo "quit" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
+            sleep 10
+          fi
+
+      - name: Compact qcow2
+        run: |
+          qemu-img convert -c -O qcow2 haos.qcow2 haos-preinit.qcow2
+
+      - name: Upload prebuilt image
+        uses: actions/upload-artifact@v4
+        with:
+          name: haos-preinit-image
+          path: haos-preinit.qcow2
