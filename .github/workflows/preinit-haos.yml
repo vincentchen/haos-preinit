@@ -31,7 +31,13 @@ jobs:
 
       - name: Prepare OVMF variables
         run: |
-          cp /usr/share/OVMF/OVMF_VARS.fd ./ovmf-vars.fd
+          if [ -f /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
+            echo "OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd" >> "$GITHUB_ENV"
+            cp /usr/share/OVMF/OVMF_VARS_4M.fd ./ovmf-vars.fd
+          else
+            echo "OVMF_CODE=/usr/share/OVMF/OVMF_CODE.fd" >> "$GITHUB_ENV"
+            cp /usr/share/OVMF/OVMF_VARS.fd ./ovmf-vars.fd
+          fi
 
       - name: Start QEMU
         run: |
@@ -39,7 +45,7 @@ jobs:
             -machine q35,accel=kvm:tcg \
             -smp 2 \
             -m 2048 \
-            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd \
+            -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
             -drive if=pflash,format=raw,file=./ovmf-vars.fd \
             -drive file=haos.qcow2,if=virtio,format=qcow2 \
             -netdev user,id=net0,net=10.0.2.0/24,hostfwd=tcp::8123-:8123 \
