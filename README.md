@@ -10,6 +10,6 @@
 
 ## 说明
 
-- HAOS 版本在 `.github/workflows/preinit-haos.yml` 的 `HA_VERSION` 中修改（当前为 `18.5`）。
-- 由于 HAOS 18.5 稳定版 Release 暂未上传 x86_64 的 `haos_ova-18.5.qcow2.xz`，下载步骤会自动回退到 `18.5.rc1`；上游补传后会自动使用 18.5 稳定版。
+- HAOS 版本在 `.github/workflows/preinit-haos.yml` 的 `HA_VERSION` 中修改（当前为 `18.4`，即 x86_64/OVA 的最新正式版）。
+- 注意：HAOS 18.5 是仅面向 Raspberry Pi / Yellow 的安全更新，没有 x86_64 的 qcow2/OVA 构建，因此 x86 平台请使用 18.4。
 - GitHub 托管 runner 无 KVM，QEMU 会回退到 TCG 软件模拟，启动较慢，整体耗时可能 15–40 分钟。

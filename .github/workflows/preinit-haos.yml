@@ -14,19 +14,9 @@ jobs:
 
       - name: Download HAOS image
         run: |
-          export HA_VERSION="18.5"
-          # 18.5 stable currently ships without the x86_64 OVA/qcow2 asset,
-          # so fall back to the 18.5 release candidate when it is missing.
-          for V in "$HA_VERSION" "${HA_VERSION}.rc1"; do
-            export DL_URL="https://github.com/home-assistant/operating-system/releases/download/${V}/haos_ova-${V}.qcow2.xz"
-            echo "Trying HAOS ${V}: ${DL_URL}"
-            if wget -q -O haos.qcow2.xz "$DL_URL" && [ -s haos.qcow2.xz ] && unxz -t haos.qcow2.xz; then
-              echo "Downloaded HAOS ${V}"
-              break
-            fi
-            rm -f haos.qcow2.xz
-          done
-          test -s haos.qcow2.xz
+          export HA_VERSION="18.4"
+          export DL_URL="https://github.com/home-assistant/operating-system/releases/download/${HA_VERSION}/haos_ova-${HA_VERSION}.qcow2.xz"
+          wget -q -O haos.qcow2.xz "$DL_URL"
           unxz -k haos.qcow2.xz
 
       - name: Prepare OVMF variables
