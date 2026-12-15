@@ -14,7 +14,7 @@ jobs:
 
       - name: Download HAOS image
         run: |
-          export HA_VERSION="18.4"
+          export HA_VERSION="18.5"
           export DL_URL="https://github.com/home-assistant/operating-system/releases/download/${HA_VERSION}/haos_ova-${HA_VERSION}.qcow2.xz"
           wget -q -O haos.qcow2.xz "$DL_URL"
           unxz -k haos.qcow2.xz
