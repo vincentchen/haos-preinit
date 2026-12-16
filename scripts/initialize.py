@@ -183,39 +183,27 @@ def discover_api(candidates, timeout):
 
 
 def complete_onboarding(api, name, username, password, language):
-    try:
-        resp = api.request(
-            "POST",
-            "/api/onboarding/users",
-            data={
-                "client_id": CLIENT_ID,
-                "name": name,
-                "username": username,
-                "password": password,
-                "language": language,
-            },
-        )
-    except ApiError as exc:
-        if exc.status == 400 and b"already" in exc.body.lower():
-            log("onboarding already completed, skipping")
-            return False
-        raise
+    """Create the owner account, then finish the remaining onboarding steps.
+
+    Only the user step is unauthenticated; core_config, analytics and
+    integration require the owner token, so the auth code is exchanged first.
+    """
+    resp = api.request(
+        "POST",
+        "/api/onboarding/users",
+        data={
+            "client_id": CLIENT_ID,
+            "name": name,
+            "username": username,
+            "password": password,
+            "language": language,
+        },
+    )
     auth_code = resp.get("auth_code")
     if not auth_code:
         raise SystemExit(f"onboarding did not return an auth code: {resp}")
     log(f"owner account created: {username}")
-    for step in ("core_config", "analytics", "integration"):
-        body = {}
-        if step == "integration":
-            body = {"client_id": CLIENT_ID, "redirect_uri": CLIENT_ID}
-        try:
-            api.request("POST", f"/api/onboarding/{step}", data=body)
-            log(f"onboarding step done: {step}")
-        except ApiError as exc:
-            if exc.status == 400:
-                log(f"onboarding step {step} skipped: {exc.body[:120]!r}")
-            else:
-                raise
+
     status, raw = api._call(
         "POST",
         "/auth/token",
@@ -232,6 +220,24 @@ def complete_onboarding(api, name, username, password, language):
     api.token = tokens["access_token"]
     api.refresh_token = tokens.get("refresh_token")
     log("authenticated as owner")
+
+    steps = [
+        ("core_config", {}),
+        ("analytics", {}),
+        ("integration", {"client_id": CLIENT_ID, "redirect_uri": CLIENT_ID}),
+    ]
+    for step, body in steps:
+        try:
+            api.request("POST", f"/api/onboarding/{step}", data=body)
+            log(f"onboarding step done: {step}")
+        except ApiError as exc:
+            if exc.status in (400, 403):
+                log(f"onboarding step {step} skipped: {exc.body[:120]!r}")
+            else:
+                raise
+
+    remaining = api.request("GET", "/api/onboarding")
+    log(f"onboarding status: {remaining}")
     return True
 
 
