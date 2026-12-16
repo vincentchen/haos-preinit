@@ -182,12 +182,12 @@ jobs:
 
           # GitHub caps a release asset at 2 GiB, so split larger images.
           ASSETS="haos-preinit.qcow2 haos-preinit.qcow2.sha256"
-          REASSEMBLE=""
+          SPLIT=0
           if [ "$(stat -c%s haos-preinit.qcow2)" -ge 2000000000 ]; then
             rm -f haos-preinit.qcow2.part*
             split -b 1900M -d -a 2 haos-preinit.qcow2 haos-preinit.qcow2.part
             ASSETS="$(ls haos-preinit.qcow2.part* | tr '\n' ' ')haos-preinit.qcow2.sha256"
-            REASSEMBLE="镜像超过 GitHub Release 单资产 2 GiB 上限，已按 1900 MiB 分卷。下载全部 part 文件后重组：\n\n\`\`\`bash\ncat haos-preinit.qcow2.part* > haos-preinit.qcow2\nsha256sum -c haos-preinit.qcow2.sha256\n\`\`\`\n"
+            SPLIT=1
           fi
 
           cat > notes.md <<EOF
@@ -199,17 +199,32 @@ jobs:
           - 所有者账号：\`${{ inputs.owner_username }}\`（密码在触发 workflow 时指定，首次登录后请修改）
           - sha256：\`${SHA}\`
 
-          ${REASSEMBLE}
+          EOF
+          if [ "$SPLIT" = "1" ]; then
+            cat >> notes.md <<'EOF'
+
+          ### 重组镜像
+
+          镜像超过 GitHub Release 单资产 2 GiB 上限，已按 1900 MiB 分卷。下载全部 part 文件后重组：
+
+          ```bash
+          cat haos-preinit.qcow2.part* > haos-preinit.qcow2
+          sha256sum -c haos-preinit.qcow2.sha256
+          ```
+          EOF
+          fi
+          cat >> notes.md <<'EOF'
+
           导入 Proxmox VE：
 
-          \`\`\`bash
-          qm create 100 --name haos --machine q35 --bios ovmf --cores 2 --memory 4096 \\
+          ```bash
+          qm create 100 --name haos --machine q35 --bios ovmf --cores 2 --memory 4096 \
             --scsihw virtio-scsi-pci --net0 virtio,bridge=vmbr0 --ostype l26
           qm set 100 --efidisk0 local-lvm:0,efitype=4m,pre-enrolled-keys=0
           qm importdisk 100 haos-preinit.qcow2 local-lvm
           qm set 100 --scsi0 local-lvm:vm-100-disk-0 --boot order=scsi0
           qm start 100
-          \`\`\`
+          ```
           EOF
           sed -i 's/^ *//' notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
