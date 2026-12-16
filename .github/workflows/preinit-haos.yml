@@ -57,7 +57,7 @@ jobs:
             -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
             -drive if=pflash,format=raw,file=./ovmf-vars.fd \
             -drive file=haos.qcow2,if=virtio,format=qcow2 \
-            -netdev user,id=net0,net=10.0.2.0/24,hostfwd=tcp::8123-:8123 \
+            -netdev user,id=net0,net=10.0.2.0/24,hostfwd=tcp::8123-:8123,hostfwd=tcp::8124-:80 \
             -device virtio-net-pci,netdev=net0 \
             -chardev socket,id=qga0,path=/tmp/qga.sock,server=on,wait=off \
             -device virtio-serial \
@@ -79,6 +79,7 @@ jobs:
         run: |
           python3 scripts/initialize.py \
             --base http://127.0.0.1:8123 \
+            --base http://127.0.0.1:8124 \
             --username "${{ inputs.owner_username }}" \
             --password "${{ inputs.owner_password }}" \
             --qemu-pid-file /tmp/qemu.pid \

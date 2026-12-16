@@ -150,10 +150,27 @@ def wait_for(desc, fn, timeout, interval=10):
     raise SystemExit(f"TIMEOUT waiting for {desc} (last: {last})")
 
 
-def wait_api_running(api, timeout):
+def discover_api(candidates, timeout):
+    """Find the Home Assistant API.
+
+    Since 2026.12 Core serves on its active port and answers 307 redirects on
+    the legacy 8123 port until onboarding completes, so the port that really
+    hosts the API has to be probed instead of assumed.
+    """
+
     def probe():
-        status, raw = api._call("GET", "/api/")
-        return status == 401 and b"API running" in raw
+        for base in candidates:
+            api = Api(base)
+            try:
+                status, raw = api._call("GET", "/api/", timeout=10)
+            except Exception as exc:  # noqa: BLE001 - port may not be reachable yet
+                log(f"    {base}: {exc}")
+                continue
+            if status == 401 and b"API running" in raw:
+                log(f"Home Assistant API answered on {base}")
+                return api
+            log(f"    {base}: HTTP {status}")
+        return False
 
     return wait_for("Home Assistant Core API", probe, timeout)
 
@@ -320,7 +337,12 @@ def addon_count(api):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--base", default="http://127.0.0.1:8123")
+    parser.add_argument(
+        "--base",
+        action="append",
+        default=None,
+        help="API base URL to probe, repeatable (default: 8123 and the mapped active port)",
+    )
     parser.add_argument("--username", default="homeassistant")
     parser.add_argument("--password", default="homeassistant")
     parser.add_argument("--name", default="Home Assistant")
@@ -333,8 +355,8 @@ def main():
     global PID_FILE
     PID_FILE = args.qemu_pid_file
 
-    api = Api(args.base)
-    wait_api_running(api, args.core_timeout)
+    candidates = args.base or ["http://127.0.0.1:8123", "http://127.0.0.1:8124"]
+    api = discover_api(candidates, args.core_timeout)
     complete_onboarding(api, args.name, args.username, args.password, args.language)
     wait_core_running(api, args.core_timeout)
     wait_core_settled(api, 600)
