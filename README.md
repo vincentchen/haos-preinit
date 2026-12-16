@@ -8,6 +8,8 @@
 2. 点击 **Run workflow**。
 3. 运行结束后下载 artifact `haos-preinit-image`（`haos-preinit.qcow2`）。
 
+就绪判定使用 Home Assistant Core 的真实 API：`GET :8123/api/` 返回 `401 {"message":"API running."}`。仅 8123 有响应是不够的——Core 镜像尚未启动时，Supervisor 会用 `landingpage` 占位容器占用该端口。
+
 ## 说明
 
 - HAOS 版本在 `.github/workflows/preinit-haos.yml` 的 `HA_VERSION` 中修改（当前为 `18.4`，即 x86_64/OVA 的最新正式版）。

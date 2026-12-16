@@ -5,7 +5,7 @@ on:
 jobs:
   preinit:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Install dependencies
         run: |
@@ -40,43 +40,74 @@ jobs:
             -drive file=haos.qcow2,if=virtio,format=qcow2 \
             -netdev user,id=net0,net=10.0.2.0/24,hostfwd=tcp::8123-:8123 \
             -device virtio-net-pci,netdev=net0 \
+            -chardev socket,id=qga0,path=/tmp/qga.sock,server=on,wait=off \
+            -device virtio-serial \
+            -device virtserialport,chardev=qga0,name=org.qemu.guest_agent.0 \
             -monitor unix:/tmp/qemu-monitor.sock,server,nowait \
             -serial file:haos-serial.log \
             -display none \
             -daemonize
 
-      - name: Wait for Home Assistant ready
+      - name: Wait for Home Assistant Core
         run: |
           set -e
-          MAX_WAIT_SEC=2400
+          MAX_WAIT_SEC=3000
           START=$(date +%s)
-          echo "Waiting for HA on 127.0.0.1:8123 ..."
+          echo "Waiting for Home Assistant Core on 127.0.0.1:8123 (/api/) ..."
           while true; do
-            if curl --connect-timeout 3 -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8123 | grep -E '^2|^3'; then
-              echo "✅ Home Assistant HTTP endpoint is ready"
+            CODE=$(curl --connect-timeout 3 -s -o /tmp/ha-api.txt -w "%{http_code}" http://127.0.0.1:8123/api/ || true)
+            # The real core answers 401 with {"message":"API running."}, while the
+            # "landingpage" placeholder container answers 200 and also holds :8123.
+            if [ "$CODE" = "401" ] && grep -q "API running" /tmp/ha-api.txt; then
+              echo "✅ Home Assistant Core is ready"
+              cat /tmp/ha-api.txt
               break
             fi
             NOW=$(date +%s)
             ELAPSED=$(( NOW - START ))
             if [[ $ELAPSED -ge $MAX_WAIT_SEC ]]; then
-              echo "❌ Timeout waiting for HA"
+              echo "❌ Timeout waiting for Home Assistant Core (last HTTP $CODE)"
+              cat /tmp/ha-api.txt 2>/dev/null || true
               cat haos-serial.log
               exit 1
             fi
             sleep 15
           done
 
-      - name: Graceful poweroff via QEMU monitor
+      - name: Graceful shutdown via QEMU guest agent
         run: |
-          echo "system_powerdown" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
-          sleep 90
+          for i in $(seq 1 30); do
+            if socat - UNIX-CONNECT:/tmp/qga.sock <<<'{"execute":"guest-sync","arguments":{"id":1}}' 2>/dev/null | grep -q '"return"'; then
+              echo "guest agent reachable"
+              break
+            fi
+            sleep 2
+          done
+          echo '{"execute":"guest-shutdown"}' | socat - UNIX-CONNECT:/tmp/qga.sock || true
+          for i in $(seq 1 60); do
+            if ! pgrep -x qemu-system-x86 >/dev/null; then
+              echo "✅ QEMU exited after guest-shutdown"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "⚠️ QEMU still running after guest-shutdown (180s)"
 
-      - name: Stop QEMU if still alive
+      - name: Fallback poweroff via QEMU monitor
         run: |
-          if socat - UNIX-CONNECT:/tmp/qemu-monitor.sock <<<'info status' 2>/dev/null; then
+          if pgrep -x qemu-system-x86 >/dev/null; then
+            echo "system_powerdown" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
+            for i in $(seq 1 30); do
+              pgrep -x qemu-system-x86 >/dev/null || break
+              sleep 3
+            done
+          fi
+          if pgrep -x qemu-system-x86 >/dev/null; then
+            echo "⚠️ ACPI powerdown ignored, forcing quit"
             echo "quit" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
             sleep 10
           fi
+          pgrep -x qemu-system-x86 >/dev/null && { echo "❌ QEMU still alive"; exit 1; } || echo "✅ QEMU stopped"
 
       - name: Compact qcow2
         run: |
@@ -87,3 +118,11 @@ jobs:
         with:
           name: haos-preinit-image
           path: haos-preinit.qcow2
+
+      - name: Upload serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: haos-serial-log
+          path: haos-serial.log
+          if-no-files-found: ignore
