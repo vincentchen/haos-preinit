@@ -1,12 +1,32 @@
 name: Preinit HAOS qcow2
 on:
   workflow_dispatch:
+    inputs:
+      owner_username:
+        description: Owner account username created during onboarding
+        default: homeassistant
+      owner_password:
+        description: Owner account password (change it after the first login)
+        default: homeassistant
+      publish_release:
+        description: Publish the finished image as a GitHub Release
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  HA_VERSION: "18.4"
 
 jobs:
   preinit:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Install dependencies
         run: |
           sudo apt update -y
@@ -14,7 +34,6 @@ jobs:
 
       - name: Download HAOS image
         run: |
-          export HA_VERSION="18.4"
           export DL_URL="https://github.com/home-assistant/operating-system/releases/download/${HA_VERSION}/haos_ova-${HA_VERSION}.qcow2.xz"
           wget -q -O haos.qcow2.xz "$DL_URL"
           unxz -k haos.qcow2.xz
@@ -33,8 +52,8 @@ jobs:
         run: |
           qemu-system-x86_64 \
             -machine q35,accel=kvm:tcg \
-            -smp 2 \
-            -m 2048 \
+            -smp 4 \
+            -m 4096 \
             -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE} \
             -drive if=pflash,format=raw,file=./ovmf-vars.fd \
             -drive file=haos.qcow2,if=virtio,format=qcow2 \
@@ -48,42 +67,25 @@ jobs:
             -display none \
             -daemonize
 
-      - name: Wait for Home Assistant Core
+      - name: Initialize Home Assistant
         run: |
-          set -e
-          MAX_WAIT_SEC=3000
-          START=$(date +%s)
-          echo "Waiting for Home Assistant Core on 127.0.0.1:8123 (/api/) ..."
-          while true; do
-            CODE=$(curl --connect-timeout 3 -s -o /tmp/ha-api.txt -w "%{http_code}" http://127.0.0.1:8123/api/ || true)
-            # The real core answers 401 with {"message":"API running."}, while the
-            # "landingpage" placeholder container answers 200 and also holds :8123.
-            if [ "$CODE" = "401" ] && grep -q "API running" /tmp/ha-api.txt; then
-              echo "✅ Home Assistant Core is ready"
-              cat /tmp/ha-api.txt
-              break
-            fi
-            NOW=$(date +%s)
-            ELAPSED=$(( NOW - START ))
-            if [[ $ELAPSED -ge $MAX_WAIT_SEC ]]; then
-              echo "❌ Timeout waiting for Home Assistant Core (last HTTP $CODE)"
-              cat /tmp/ha-api.txt 2>/dev/null || true
-              cat haos-serial.log
-              exit 1
-            fi
-            sleep 15
-          done
+          python3 scripts/initialize.py \
+            --base http://127.0.0.1:8123 \
+            --username "${{ inputs.owner_username }}" \
+            --password "${{ inputs.owner_password }}" \
+            --core-timeout 3000 \
+            --update-timeout 3000
 
       - name: Graceful shutdown via QEMU guest agent
         run: |
           for i in $(seq 1 30); do
-            if socat - UNIX-CONNECT:/tmp/qga.sock <<<'{"execute":"guest-sync","arguments":{"id":1}}' 2>/dev/null | grep -q '"return"'; then
+            if (printf '{"execute":"guest-ping"}\n'; sleep 1) | socat -t 5 - UNIX-CONNECT:/tmp/qga.sock 2>/dev/null | grep -q '"return"'; then
               echo "guest agent reachable"
               break
             fi
             sleep 2
           done
-          echo '{"execute":"guest-shutdown"}' | socat - UNIX-CONNECT:/tmp/qga.sock || true
+          (printf '{"execute":"guest-shutdown"}\n'; sleep 2) | socat -t 5 - UNIX-CONNECT:/tmp/qga.sock || true
           for i in $(seq 1 60); do
             if ! pgrep -x qemu-system-x86 >/dev/null; then
               echo "✅ QEMU exited after guest-shutdown"
@@ -91,7 +93,7 @@ jobs:
             fi
             sleep 3
           done
-          echo "⚠️ QEMU still running after guest-shutdown (180s)"
+          echo "⚠️ QEMU still running 180s after guest-shutdown"
 
       - name: Fallback poweroff via QEMU monitor
         run: |
@@ -107,17 +109,26 @@ jobs:
             echo "quit" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
             sleep 10
           fi
-          pgrep -x qemu-system-x86 >/dev/null && { echo "❌ QEMU still alive"; exit 1; } || echo "✅ QEMU stopped"
+          if pgrep -x qemu-system-x86 >/dev/null; then
+            echo "❌ QEMU still alive"
+            exit 1
+          fi
+          echo "✅ QEMU stopped"
 
       - name: Compact qcow2
         run: |
           qemu-img convert -c -O qcow2 haos.qcow2 haos-preinit.qcow2
+          qemu-img check haos-preinit.qcow2
+          qemu-img info haos-preinit.qcow2
+          sha256sum haos-preinit.qcow2 | tee haos-preinit.qcow2.sha256
 
       - name: Upload prebuilt image
         uses: actions/upload-artifact@v4
         with:
           name: haos-preinit-image
-          path: haos-preinit.qcow2
+          path: |
+            haos-preinit.qcow2
+            haos-preinit.qcow2.sha256
 
       - name: Upload serial log
         if: always()
@@ -126,3 +137,40 @@ jobs:
           name: haos-serial-log
           path: haos-serial.log
           if-no-files-found: ignore
+
+      - name: Publish release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${HA_VERSION}-preinit"
+          SHA=$(cut -d' ' -f1 haos-preinit.qcow2.sha256)
+          SIZE=$(du -h haos-preinit.qcow2 | cut -f1)
+          cat > notes.md <<EOF
+          Home Assistant OS ${HA_VERSION} qcow2，已完成首次启动初始化：Core 就绪、onboarding 完成、插件商店（add-on store）已加载、Core/Supervisor 已升级到最新，随后优雅关机导出。
+
+          - 基础镜像：\`haos_ova-${HA_VERSION}.qcow2.xz\`（x86_64/OVA 最新正式版；18.5 仅面向 Raspberry Pi / Yellow）
+          - 容量：虚拟磁盘 32 GiB，压缩 qcow2 实际约 ${SIZE}
+          - 生成：GitHub Actions run [${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})
+          - 所有者账号：\`${{ inputs.owner_username }}\`，密码见运行记录（首次登录后请自行修改）
+          - sha256：\`${SHA}\`
+
+          导入 Proxmox VE：
+
+          \`\`\`bash
+          qm create 100 --name haos --machine q35 --bios ovmf --cores 2 --memory 4096 \\
+            --scsihw virtio-scsi-pci --net0 virtio,bridge=vmbr0 --ostype l26
+          qm set 100 --efidisk0 local-lvm:0,efitype=4m,pre-enrolled-keys=0
+          qm importdisk 100 haos-preinit.qcow2 local-lvm
+          qm set 100 --scsi0 local-lvm:vm-100-disk-0 --boot order=scsi0
+          qm start 100
+          \`\`\`
+          EOF
+          sed -i 's/^ *//' notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" haos-preinit.qcow2 haos-preinit.qcow2.sha256 --clobber
+            gh release edit "$TAG" --title "HAOS ${HA_VERSION} preinit qcow2" --notes-file notes.md
+          else
+            gh release create "$TAG" haos-preinit.qcow2 haos-preinit.qcow2.sha256 \
+              --title "HAOS ${HA_VERSION} preinit qcow2" --notes-file notes.md
+          fi
