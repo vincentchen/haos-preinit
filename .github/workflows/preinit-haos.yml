@@ -179,15 +179,27 @@ jobs:
           TAG="v${HA_VERSION}-preinit"
           SHA=$(cut -d' ' -f1 haos-preinit.qcow2.sha256)
           SIZE=$(du -h haos-preinit.qcow2 | cut -f1)
+
+          # GitHub caps a release asset at 2 GiB, so split larger images.
+          ASSETS="haos-preinit.qcow2 haos-preinit.qcow2.sha256"
+          REASSEMBLE=""
+          if [ "$(stat -c%s haos-preinit.qcow2)" -ge 2000000000 ]; then
+            rm -f haos-preinit.qcow2.part*
+            split -b 1900M -d -a 2 haos-preinit.qcow2 haos-preinit.qcow2.part
+            ASSETS="$(ls haos-preinit.qcow2.part* | tr '\n' ' ')haos-preinit.qcow2.sha256"
+            REASSEMBLE="镜像超过 GitHub Release 单资产 2 GiB 上限，已按 1900 MiB 分卷。下载全部 part 文件后重组：\n\n\`\`\`bash\ncat haos-preinit.qcow2.part* > haos-preinit.qcow2\nsha256sum -c haos-preinit.qcow2.sha256\n\`\`\`\n"
+          fi
+
           cat > notes.md <<EOF
           Home Assistant OS ${HA_VERSION} qcow2，已完成首次启动初始化：Core 就绪、onboarding 完成、插件商店（add-on store）已加载、Core/Supervisor 已升级到最新，随后优雅关机导出。
 
           - 基础镜像：\`haos_ova-${HA_VERSION}.qcow2.xz\`（x86_64/OVA 最新正式版；18.5 仅面向 Raspberry Pi / Yellow）
           - 容量：虚拟磁盘 32 GiB，压缩 qcow2 实际约 ${SIZE}
           - 生成：GitHub Actions run [${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})
-          - 所有者账号：\`${{ inputs.owner_username }}\`，密码见运行记录（首次登录后请自行修改）
+          - 所有者账号：\`${{ inputs.owner_username }}\`（密码在触发 workflow 时指定，首次登录后请修改）
           - sha256：\`${SHA}\`
 
+          ${REASSEMBLE}
           导入 Proxmox VE：
 
           \`\`\`bash
@@ -201,9 +213,9 @@ jobs:
           EOF
           sed -i 's/^ *//' notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" haos-preinit.qcow2 haos-preinit.qcow2.sha256 --clobber
+            gh release upload "$TAG" $ASSETS --clobber
             gh release edit "$TAG" --title "HAOS ${HA_VERSION} preinit qcow2" --notes-file notes.md
           else
-            gh release create "$TAG" haos-preinit.qcow2 haos-preinit.qcow2.sha256 \
+            gh release create "$TAG" $ASSETS \
               --title "HAOS ${HA_VERSION} preinit qcow2" --notes-file notes.md
           fi
