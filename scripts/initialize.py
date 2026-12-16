@@ -7,6 +7,7 @@ standard library so it can run straight on a GitHub Actions runner.
 """
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -14,10 +15,21 @@ import urllib.parse
 import urllib.request
 
 CLIENT_ID = "http://homeassistant.local:8123/"
+PID_FILE = None
 
 
 def log(*args):
     print(time.strftime("[%H:%M:%S]"), *args, flush=True)
+
+
+def ensure_qemu_alive():
+    if not PID_FILE:
+        return
+    try:
+        pid = int(open(PID_FILE).read().strip())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        raise SystemExit("QEMU is no longer running; aborting")
 
 
 class ApiError(Exception):
@@ -91,10 +103,32 @@ def payload(resp):
     return resp
 
 
+def guest_diagnostics():
+    """Print guest-side state through the QEMU guest agent (best effort)."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import qga  # noqa: PLC0415
+
+        print("--- guest journal ---", flush=True)
+        print(qga.run("journalctl -b -n 30 --no-pager | tail -20", timeout=30), flush=True)
+        print("--- supervisor ---", flush=True)
+        print(qga.run("ha supervisor info 2>&1 | head -20", timeout=30), flush=True)
+        print("--- containers ---", flush=True)
+        print(qga.run("docker ps -a --format '{{.Names}} {{.Status}}' 2>&1 | head -15", timeout=30), flush=True)
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never break the run
+        print(f"(guest diagnostics unavailable: {exc})", flush=True)
+
+
 def wait_for(desc, fn, timeout, interval=10):
     start = time.time()
     last = None
+    last_diag = time.time()
     while time.time() - start < timeout:
+        ensure_qemu_alive()
+        if time.time() - last_diag > 300:
+            last_diag = time.time()
+            log(f"still waiting for {desc}, collecting guest diagnostics")
+            guest_diagnostics()
         try:
             result = fn()
             if result:
@@ -286,9 +320,13 @@ def main():
     parser.add_argument("--password", default="homeassistant")
     parser.add_argument("--name", default="Home Assistant")
     parser.add_argument("--language", default="zh-Hans")
-    parser.add_argument("--core-timeout", type=int, default=2400)
+    parser.add_argument("--core-timeout", type=int, default=1800)
     parser.add_argument("--update-timeout", type=int, default=2400)
+    parser.add_argument("--qemu-pid-file", default=None)
     args = parser.parse_args()
+
+    global PID_FILE
+    PID_FILE = args.qemu_pid_file
 
     api = Api(args.base)
     wait_api_running(api, args.core_timeout)

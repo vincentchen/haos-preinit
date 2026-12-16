@@ -50,7 +50,7 @@ jobs:
 
       - name: Start QEMU
         run: |
-          qemu-system-x86_64 \
+          nohup qemu-system-x86_64 \
             -machine q35,accel=kvm:tcg \
             -smp 4 \
             -m 4096 \
@@ -65,7 +65,15 @@ jobs:
             -monitor unix:/tmp/qemu-monitor.sock,server,nowait \
             -serial file:haos-serial.log \
             -display none \
-            -daemonize
+            > qemu.log 2>&1 &
+          echo $! > /tmp/qemu.pid
+          sleep 3
+          if ! kill -0 "$(cat /tmp/qemu.pid)" 2>/dev/null; then
+            echo "❌ QEMU failed to start"
+            cat qemu.log
+            exit 1
+          fi
+          echo "QEMU started with pid $(cat /tmp/qemu.pid)"
 
       - name: Initialize Home Assistant
         run: |
@@ -73,21 +81,42 @@ jobs:
             --base http://127.0.0.1:8123 \
             --username "${{ inputs.owner_username }}" \
             --password "${{ inputs.owner_password }}" \
-            --core-timeout 3000 \
-            --update-timeout 3000
+            --qemu-pid-file /tmp/qemu.pid \
+            --core-timeout 1800 \
+            --update-timeout 2700
+
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          echo "--- QEMU process ---"
+          ps -o pid,stat,etime,pcpu,comm -p "$(cat /tmp/qemu.pid)" || true
+          echo "--- QEMU log ---"
+          tail -60 qemu.log || true
+          echo "--- monitor status ---"
+          echo "info status" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
+          echo "--- guest journal ---"
+          python3 scripts/qga.py exec 'journalctl -b -n 100 --no-pager' || true
+          echo "--- failed units ---"
+          python3 scripts/qga.py exec 'systemctl --failed --no-pager' || true
+          echo "--- supervisor log ---"
+          python3 scripts/qga.py exec 'ha supervisor logs 2>&1 | tail -40' || true
+          echo "--- containers ---"
+          python3 scripts/qga.py exec 'docker ps -a 2>&1 | head -20' || true
+          echo "--- serial tail ---"
+          tail -40 haos-serial.log || true
 
       - name: Graceful shutdown via QEMU guest agent
         run: |
           for i in $(seq 1 30); do
-            if (printf '{"execute":"guest-ping"}\n'; sleep 1) | socat -t 5 - UNIX-CONNECT:/tmp/qga.sock 2>/dev/null | grep -q '"return"'; then
+            if python3 scripts/qga.py ping >/dev/null 2>&1; then
               echo "guest agent reachable"
               break
             fi
             sleep 2
           done
-          (printf '{"execute":"guest-shutdown"}\n'; sleep 2) | socat -t 5 - UNIX-CONNECT:/tmp/qga.sock || true
+          python3 scripts/qga.py shutdown || true
           for i in $(seq 1 60); do
-            if ! pgrep -x qemu-system-x86 >/dev/null; then
+            if ! kill -0 "$(cat /tmp/qemu.pid)" 2>/dev/null; then
               echo "✅ QEMU exited after guest-shutdown"
               exit 0
             fi
@@ -97,19 +126,20 @@ jobs:
 
       - name: Fallback poweroff via QEMU monitor
         run: |
-          if pgrep -x qemu-system-x86 >/dev/null; then
+          PID=$(cat /tmp/qemu.pid)
+          if kill -0 "$PID" 2>/dev/null; then
             echo "system_powerdown" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
             for i in $(seq 1 30); do
-              pgrep -x qemu-system-x86 >/dev/null || break
+              kill -0 "$PID" 2>/dev/null || break
               sleep 3
             done
           fi
-          if pgrep -x qemu-system-x86 >/dev/null; then
+          if kill -0 "$PID" 2>/dev/null; then
             echo "⚠️ ACPI powerdown ignored, forcing quit"
             echo "quit" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock || true
             sleep 10
           fi
-          if pgrep -x qemu-system-x86 >/dev/null; then
+          if kill -0 "$PID" 2>/dev/null; then
             echo "❌ QEMU still alive"
             exit 1
           fi
@@ -130,12 +160,14 @@ jobs:
             haos-preinit.qcow2
             haos-preinit.qcow2.sha256
 
-      - name: Upload serial log
+      - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: haos-serial-log
-          path: haos-serial.log
+          name: haos-logs
+          path: |
+            haos-serial.log
+            qemu.log
           if-no-files-found: ignore
 
       - name: Publish release
