@@ -155,20 +155,27 @@ def discover_api(candidates, timeout):
 
     Since 2026.12 Core serves on its active port and answers 307 redirects on
     the legacy 8123 port until onboarding completes, so the port that really
-    hosts the API has to be probed instead of assumed.
+    hosts the API is probed with /api/onboarding: it needs no auth and only
+    Home Assistant answers it with a JSON list of onboarding steps.
     """
 
     def probe():
         for base in candidates:
             api = Api(base)
             try:
-                status, raw = api._call("GET", "/api/", timeout=10)
+                status, raw = api._call("GET", "/api/onboarding", timeout=10)
             except Exception as exc:  # noqa: BLE001 - port may not be reachable yet
                 log(f"    {base}: {exc}")
                 continue
-            if status == 401 and b"API running" in raw:
-                log(f"Home Assistant API answered on {base}")
-                return api
+            if status == 200:
+                try:
+                    steps = json.loads(raw)
+                except json.JSONDecodeError:
+                    steps = None
+                if isinstance(steps, list) and any(isinstance(s, dict) and "step" in s for s in steps):
+                    api_status, _ = api._call("GET", "/api/", timeout=10)
+                    log(f"Home Assistant API on {base} (api status {api_status}, onboarding {steps})")
+                    return api
             log(f"    {base}: HTTP {status}")
         return False
 
