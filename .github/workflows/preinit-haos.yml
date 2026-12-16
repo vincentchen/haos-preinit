@@ -22,7 +22,7 @@ env:
 jobs:
   preinit:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -82,8 +82,8 @@ jobs:
             --username "${{ inputs.owner_username }}" \
             --password "${{ inputs.owner_password }}" \
             --qemu-pid-file /tmp/qemu.pid \
-            --core-timeout 1800 \
-            --update-timeout 2700
+            --core-timeout 3600 \
+            --update-timeout 3600
 
       - name: Collect diagnostics
         if: failure()

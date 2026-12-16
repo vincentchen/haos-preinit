@@ -105,16 +105,21 @@ def payload(resp):
 
 def guest_diagnostics():
     """Print guest-side state through the QEMU guest agent (best effort)."""
-    try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    def run(cmd):
         import qga  # noqa: PLC0415
 
-        print("--- guest journal ---", flush=True)
-        print(qga.run("journalctl -b -n 30 --no-pager | tail -20", timeout=30), flush=True)
-        print("--- supervisor ---", flush=True)
-        print(qga.run("ha supervisor info 2>&1 | head -20", timeout=30), flush=True)
+        client = qga.Client()
+        try:
+            return client.run(cmd, timeout=60)
+        finally:
+            client.close()
+
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         print("--- containers ---", flush=True)
-        print(qga.run("docker ps -a --format '{{.Names}} {{.Status}}' 2>&1 | head -15", timeout=30), flush=True)
+        print(run("docker ps --format '{{.Names}} {{.Image}} {{.Status}}'"), flush=True)
+        print("--- supervisor ---", flush=True)
+        print(run("journalctl -u hassio-supervisor -n 15 --no-pager | tail -10"), flush=True)
     except Exception as exc:  # noqa: BLE001 - diagnostics must never break the run
         print(f"(guest diagnostics unavailable: {exc})", flush=True)
 
@@ -125,7 +130,7 @@ def wait_for(desc, fn, timeout, interval=10):
     last_diag = time.time()
     while time.time() - start < timeout:
         ensure_qemu_alive()
-        if time.time() - last_diag > 300:
+        if time.time() - last_diag > 600:
             last_diag = time.time()
             log(f"still waiting for {desc}, collecting guest diagnostics")
             guest_diagnostics()
