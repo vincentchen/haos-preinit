@@ -275,77 +275,101 @@ def wait_core_settled(api, timeout):
     log("core settle wait ended without reaching 10 entities")
 
 
-def supervisor_info(api):
-    return payload(api.request("GET", "/api/hassio/supervisor/info"))
+def ha_cli(cmd, timeout=600):
+    """Run an `ha` CLI command inside the guest through the QEMU guest agent."""
+    import qga  # noqa: PLC0415
 
-
-def core_info(api):
-    return payload(api.request("GET", "/api/hassio/core/info"))
-
-
-def os_info(api):
+    client = qga.Client()
     try:
-        return payload(api.request("GET", "/api/hassio/os/info"))
-    except ApiError as exc:
-        log(f"os info unavailable: {exc}")
-        return {}
+        return client.run(f"ha {cmd}", timeout=timeout)
+    finally:
+        client.close()
 
 
-def update_supervisor(api, timeout):
-    info = supervisor_info(api)
+def ha_json(cmd, timeout=600):
+    """Run `ha ... --raw-json` and parse the JSON object it prints."""
+    out = ha_cli(f"{cmd} --raw-json", timeout=timeout)
+    start = out.find("{")
+    if start == -1:
+        raise RuntimeError(f"no JSON from 'ha {cmd}': {out[:300]!r}")
+    try:
+        return json.loads(out[start:])
+    except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        obj, _ = decoder.raw_decode(out[start:])
+        return obj
+
+
+def ha_data(cmd, timeout=600):
+    resp = ha_json(cmd, timeout=timeout)
+    return resp.get("data", resp) if isinstance(resp, dict) else resp
+
+
+def wait_cli(desc, fn, timeout, interval=15):
+    start = time.time()
+    last = None
+    while time.time() - start < timeout:
+        ensure_qemu_alive()
+        try:
+            result = fn()
+            if result:
+                log(f"OK  {desc}")
+                return result
+        except Exception as exc:  # noqa: BLE001 - the supervisor restarts during updates
+            last = exc
+        time.sleep(interval)
+    raise SystemExit(f"TIMEOUT waiting for {desc} (last: {last})")
+
+
+def update_supervisor(timeout):
+    info = ha_data("supervisor info")
     log(f"supervisor {info.get('version')} (update_available={info.get('update_available')})")
     if not info.get("update_available"):
         return info.get("version")
-    latest = info.get("version_latest", "latest")
+    latest = info.get("version_latest")
     log(f"updating supervisor to {latest}")
-    api.request("POST", "/api/hassio/supervisor/update", data={})
-    wait_for(
-        f"supervisor {latest}",
-        lambda: supervisor_info(api).get("version") == latest,
-        timeout,
-        interval=15,
-    )
+    ha_cli("supervisor update", timeout=1200)
+    wait_cli(f"supervisor {latest}", lambda: ha_data("supervisor info").get("version") == latest, timeout)
     return latest
 
 
 def update_core(api, timeout):
-    info = core_info(api)
+    info = ha_data("core info")
     log(f"core {info.get('version')} (update_available={info.get('update_available')})")
     if not info.get("update_available"):
         return info.get("version")
-    latest = info.get("version_latest", "latest")
+    latest = info.get("version_latest")
     log(f"updating core to {latest}")
-    api.request("POST", "/api/hassio/core/update", data={"version": latest})
 
     def updated():
-        current = core_info(api)
-        if current.get("version") != latest:
+        if ha_data("core info").get("version") != latest:
             return False
         status, raw = api._call("GET", "/api/config")
         return status == 200 and json.loads(raw).get("state") == "RUNNING"
 
-    wait_for(f"core {latest} running", updated, timeout, interval=20)
+    ha_cli("core update", timeout=1800)
+    wait_cli(f"core {latest} running", updated, timeout, interval=20)
     return latest
 
 
-def load_addon_store(api, timeout):
+def load_addon_store(timeout):
     log("reloading add-on store")
-    api.request("POST", "/api/hassio/store/reload", data={})
+    ha_cli("store reload", timeout=1200)
 
     def store_loaded():
-        data = payload(api.request("GET", "/api/hassio/store"))
-        addons = data.get("addons") or []
-        repos = data.get("repositories") or []
+        data = ha_data("store addons")
+        addons = data.get("addons") if isinstance(data, dict) else data
         if addons:
-            log(f"add-on store: {len(addons)} add-ons, {len(repos)} repositories")
+            log(f"add-on store: {len(addons)} add-ons available")
         return addons if addons else False
 
-    return wait_for("add-on store metadata", store_loaded, timeout, interval=15)
+    return wait_cli("add-on store metadata", store_loaded, timeout)
 
 
-def addon_count(api):
-    data = payload(api.request("GET", "/api/hassio/store"))
-    return len(data.get("addons") or [])
+def addon_count():
+    data = ha_data("store addons")
+    addons = data.get("addons") if isinstance(data, dict) else data
+    return len(addons or [])
 
 
 def main():
@@ -373,19 +397,19 @@ def main():
     complete_onboarding(api, args.name, args.username, args.password, args.language)
     wait_core_running(api, args.core_timeout)
     wait_core_settled(api, 600)
-    update_supervisor(api, args.update_timeout)
-    update_core(api, args.update_timeout)
-    load_addon_store(api, args.update_timeout)
+    core_version = update_core(api, args.update_timeout)
+    supervisor_version = update_supervisor(args.update_timeout)
+    load_addon_store(args.update_timeout)
 
-    core = core_info(api)
-    sup = supervisor_info(api)
-    os_ = os_info(api)
+    core = ha_data("core info")
+    sup = ha_data("supervisor info")
+    os_ = ha_data("os info")
     log("=== summary ===")
-    log(f"core       : {core.get('version')} (latest {core.get('version_latest')})")
-    log(f"supervisor : {sup.get('version')}")
+    log(f"core       : {core.get('version')} (latest {core.get('version_latest')}, set {core_version})")
+    log(f"supervisor : {sup.get('version')} (set {supervisor_version})")
     log(f"os         : {os_.get('version')} (latest {os_.get('version_latest')})")
-    log(f"add-ons    : {addon_count(api)}")
-    log(f"owner      : {args.username} / {args.password}")
+    log(f"add-ons    : {addon_count()}")
+    log(f"owner      : {args.username} (password as given at dispatch)")
     if os_.get("update_available"):
         log("note: an OS update is pending; it is left for the user since it reboots the VM")
 
